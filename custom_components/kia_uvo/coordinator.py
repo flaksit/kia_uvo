@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
-import logging
-import traceback
 from collections.abc import Callable
+import datetime as dt
 from datetime import timedelta
 from functools import partial
-from typing import Any
+import logging
+from typing import Any, Literal
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -19,8 +18,9 @@ from homeassistant.const import (
     CONF_SCAN_INTERVAL,
     CONF_USERNAME,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -36,7 +36,10 @@ from hyundai_kia_connect_api import (
 )
 from hyundai_kia_connect_api.const import WINDOW_STATE
 from hyundai_kia_connect_api.exceptions import (
+    APIError,
     AuthenticationError,
+    NoDataFound,
+    RateLimitingError,
     UnsupportedControlError,
 )
 from hyundai_kia_connect_api.svm_image import render_views
@@ -45,20 +48,24 @@ from hyundai_kia_connect_api.Vehicle import DayTripInfo
 from .const import (
     CONF_BRAND,
     CONF_ENABLE_GEOLOCATION_ENTITY,
+    CONF_ENABLE_PUSH,
     CONF_FORCE_REFRESH_INTERVAL,
     CONF_NO_FORCE_REFRESH_HOUR_FINISH,
     CONF_NO_FORCE_REFRESH_HOUR_START,
     CONF_TOKEN,
     CONF_USE_EMAIL_WITH_GEOCODE_API,
     DEFAULT_ENABLE_GEOLOCATION_ENTITY,
+    DEFAULT_ENABLE_PUSH,
     DEFAULT_FORCE_REFRESH_INTERVAL,
     DEFAULT_NO_FORCE_REFRESH_HOUR_FINISH,
     DEFAULT_NO_FORCE_REFRESH_HOUR_START,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_USE_EMAIL_WITH_GEOCODE_API,
     DOMAIN,
+    PUSH_REFRESH_THROTTLE_S,
     OffPeakChargingMode,
 )
+from .eu_api import LegacyStatusApiEU, ReadingKey, use_legacy_status
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +80,18 @@ SIGNAL_SVM_RENDER = DOMAIN + "_{}_svm_render"
 # and lands before most first drives, so the catch-up state rarely interleaves
 # with today's trips in the history.
 DAY_TRIP_CATCH_UP_HOUR = 4
+
+# From this local hour on, the trips are fetched once an hour even without a new
+# reading: a car's status can stand still at Hyundai for days while the trips of
+# each day still come in, late in the evening. All day would cost more calls.
+DAY_TRIP_EVENING_HOUR = 18
+
+# How long to leave Hyundai alone after it refused a call for the rate limit.
+RATE_LIMIT_RETRY_AFTER_S = 2 * 60 * 60
+
+# "check" lets the library pick force or cached, "cached" is the server-side
+# cached state, "force" is an explicit fresh read.
+PollMode = Literal["check", "cached", "force"]
 
 
 class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -89,8 +108,11 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         # Trip count the sensor showed, per vehicle and day, for today and
         # yesterday only: the baseline the catch-up fetch is compared to.
         self._day_trip_shown: dict[str, dict[str, int]] = {}
-        # Last day each vehicle's catch-up fetch was attempted for.
+        # Last day each vehicle's catch-up fetch succeeded for.
         self._day_trip_caught_up: dict[str, str] = {}
+        # Per vehicle, the reading today's trips were last fetched for, how many
+        # of those fetches succeeded, and when the last one did.
+        self._day_trip_fetches: dict[str, tuple[ReadingKey, int, dt.datetime]] = {}
         # Previous day's complete data, written by the sensor as one extra
         # state and then popped.
         self.day_trip_catch_up: dict[str, DayTripInfo] = {}
@@ -103,13 +125,17 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         self._svm_views: dict[
             str, tuple[tuple[dt.datetime | None, bool], dict[str, bytes]]
         ] = {}
+        # Vehicles whose last poll failed with a vehicle-scoped API error.
+        self._failed_vehicles: set[str] = set()
+        # Consecutive failed polls per vehicle (drives the "skip it" hint).
+        self._vehicle_failures: dict[str, int] = {}
 
         self.vehicle_manager = VehicleManager(
-            region=config_entry.data.get(CONF_REGION),
-            brand=config_entry.data.get(CONF_BRAND),
-            username=config_entry.data.get(CONF_USERNAME),
-            password=config_entry.data.get(CONF_PASSWORD),
-            pin=config_entry.data.get(CONF_PIN),
+            region=config_entry.data[CONF_REGION],
+            brand=config_entry.data[CONF_BRAND],
+            username=config_entry.data[CONF_USERNAME],
+            password=config_entry.data[CONF_PASSWORD],
+            pin=config_entry.data[CONF_PIN],
             geocode_api_enable=config_entry.options.get(
                 CONF_ENABLE_GEOLOCATION_ENTITY, DEFAULT_ENABLE_GEOLOCATION_ENTITY
             ),
@@ -121,6 +147,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             if config_entry.data.get(CONF_TOKEN, None)
             else None,
         )
+        use_legacy_status(self.vehicle_manager)
         self.scan_interval: int = (
             config_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL) * 60
         )
@@ -141,6 +168,9 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
         self.use_email_with_geocode_api = config_entry.options.get(
             CONF_USE_EMAIL_WITH_GEOCODE_API, DEFAULT_USE_EMAIL_WITH_GEOCODE_API
+        )
+        self._push_enabled: bool = config_entry.options.get(
+            CONF_ENABLE_PUSH, DEFAULT_ENABLE_PUSH
         )
 
         super().__init__(
@@ -179,6 +209,11 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             await self.async_check_and_refresh_token()
         except AuthenticationError as AuthError:
             raise ConfigEntryAuthFailed(AuthError) from AuthError
+        except RateLimitingError as err:
+            # Not in upstream, where this falls under the 60 s below.
+            raise UpdateFailed(
+                f"Rate limited by the API: {err}", retry_after=RATE_LIMIT_RETRY_AFTER_S
+            ) from err
         except Exception as err:
             # Transient API errors (e.g. DeviceIDError, ReadTimeoutError) from
             # Kia's EU backend must be surfaced as UpdateFailed rather than
@@ -196,7 +231,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             ) from err
         current_hour = dt_util.now().hour
 
-        if (
+        in_force_window = (
             (self.no_force_refresh_hour_start <= self.no_force_refresh_hour_finish)
             and (
                 current_hour < self.no_force_refresh_hour_start
@@ -208,42 +243,51 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                 current_hour < self.no_force_refresh_hour_start
                 and current_hour >= self.no_force_refresh_hour_finish
             )
-        ):
-            try:
-                await self.hass.async_add_executor_job(
-                    self.vehicle_manager.check_and_force_update_vehicles,
-                    self.force_refresh_interval,
-                )
-            except Exception:
-                try:
-                    _LOGGER.exception(
-                        f"Force update failed, falling back to cached: {traceback.format_exc()}"
-                    )
-                    await self.hass.async_add_executor_job(
-                        self.vehicle_manager.update_all_vehicles_with_cached_state
-                    )
-                except Exception:
-                    _LOGGER.exception(f"Cached update failed: {traceback.format_exc()}")
-                    raise UpdateFailed(
-                        f"Error communicating with API: {traceback.format_exc()}"
-                    )
+        )
 
-        else:
-            await self.hass.async_add_executor_job(
-                self.vehicle_manager.update_all_vehicles_with_cached_state
-            )
-
+        await self._async_poll_vehicles(mode="check" if in_force_window else "cached")
         await self._async_update_day_trip_info()
-
         return self.data
 
-    async def _async_update_day_trip_info(self) -> None:
-        """Fetch today's per-trip data for every vehicle.
+    def _day_trips_due(self, vehicle_id: str) -> bool:
+        """Return whether today's trips can differ from the last fetch.
+
+        Hyundai can add a trip after the reading that came with it, so each
+        reading gets two fetches, one poll apart. In the evening one more
+        follows every hour; see DAY_TRIP_EVENING_HOUR. Without a reading key
+        (other regions and CCS2 cars) every poll fetches.
+        """
+        key = self._reading_key(vehicle_id)
+        fetch = self._day_trip_fetches.get(vehicle_id)
+        if key is None or fetch is None:
+            return True
+        fetched_for, fetches, fetched_at = fetch
+        if fetched_for != key or fetches < 2:
+            return True
+        now = dt_util.now()
+        return now.hour >= DAY_TRIP_EVENING_HOUR and now - fetched_at >= timedelta(
+            hours=1
+        )
+
+    def _reading_key(self, vehicle_id: str) -> ReadingKey | None:
+        api = self.vehicle_manager.api
+        return (
+            api.reading_key(vehicle_id) if isinstance(api, LegacyStatusApiEU) else None
+        )
+
+    async def _async_update_day_trip_info(
+        self, *, forced: set[str] | None = None
+    ) -> None:
+        """Fetch today's per-trip data for every vehicle that may have new trips.
+
+        Vehicles in ``forced`` are always fetched. Vehicles whose status poll
+        failed or whose device is disabled are skipped.
 
         A region without the endpoint raises NotImplementedError: the vehicle is
         added to day_trip_unsupported and skipped until HA restarts. A call that
-        returns with day_trip_info None is a supported vehicle with no trips
-        today (the library only builds a DayTripInfo from a non-empty day).
+        returns with day_trip_info None, or raises NoDataFound, is a supported
+        vehicle with no trips today (the library only builds a DayTripInfo from
+        a non-empty day). Any other failure is tried again at the next poll.
 
         From DAY_TRIP_CATCH_UP_HOUR on, the previous day is fetched once more
         first; see _async_catch_up_day_trip_info.
@@ -252,7 +296,11 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         today_str = now.strftime("%Y%m%d")
         yesterday_str = (now.date() - timedelta(days=1)).strftime("%Y%m%d")
         for vehicle_id, vehicle in self.vehicle_manager.vehicles.items():
-            if vehicle_id in self.day_trip_unsupported:
+            if (
+                vehicle_id in self.day_trip_unsupported
+                or vehicle_id in self._failed_vehicles
+                or not vehicle.enabled
+            ):
                 continue
             # Day rollover: drop the previous day's trips so a failed fetch
             # after midnight cannot report them as today's.
@@ -262,11 +310,19 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             ):
                 vehicle.day_trip_info = None
             previous = vehicle.day_trip_info
+            catch_up = (
+                now.hour >= DAY_TRIP_CATCH_UP_HOUR
+                and self._day_trip_caught_up.get(vehicle_id) != yesterday_str
+            )
+            if not (
+                catch_up
+                or vehicle_id in (forced or ())
+                or self._day_trips_due(vehicle_id)
+            ):
+                continue
+            key = self._reading_key(vehicle_id)
             try:
-                if (
-                    now.hour >= DAY_TRIP_CATCH_UP_HOUR
-                    and self._day_trip_caught_up.get(vehicle_id) != yesterday_str
-                ):
+                if catch_up:
                     await self._async_catch_up_day_trip_info(
                         vehicle_id, vehicle, yesterday_str
                     )
@@ -275,6 +331,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                     vehicle_id,
                     today_str,
                 )
+                self._count_day_trip_fetch(vehicle_id, key)
             except NotImplementedError:
                 self.day_trip_unsupported.add(vehicle_id)
                 _LOGGER.debug(
@@ -282,6 +339,9 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                     vehicle_id,
                 )
                 continue
+            except NoDataFound:
+                vehicle.day_trip_info = previous
+                self._count_day_trip_fetch(vehicle_id, key)
             except Exception as exc:
                 # The library clears day_trip_info before the request; keep
                 # today's last good data instead of dropping to 0 trips.
@@ -298,6 +358,13 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                 today_str: len(info.trip_list) if info is not None else 0,
             }
 
+    def _count_day_trip_fetch(self, vehicle_id: str, key: ReadingKey | None) -> None:
+        if key is None:
+            return
+        fetch = self._day_trip_fetches.get(vehicle_id)
+        fetches = fetch[1] + 1 if fetch is not None and fetch[0] == key else 1
+        self._day_trip_fetches[vehicle_id] = (key, fetches, dt_util.now())
+
     async def _async_catch_up_day_trip_info(
         self, vehicle_id: str, vehicle: Vehicle, yyyymmdd: str
     ) -> None:
@@ -306,16 +373,17 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         Covers trips that cross midnight (booked on their start day, uploaded
         after they end) and trips a car uploads late. When the day has more
         trips than the sensor showed, it is handed to the sensor through
-        day_trip_catch_up. Attempted once per day: a failure is only logged.
-        Overwrites vehicle.day_trip_info; the caller fetches today next.
+        day_trip_catch_up. Done once per day; a failure is tried again at the
+        next poll. Overwrites vehicle.day_trip_info; the caller fetches today next.
         """
-        self._day_trip_caught_up[vehicle_id] = yyyymmdd
         try:
             await self.hass.async_add_executor_job(
                 self.vehicle_manager.update_day_trip_info, vehicle_id, yyyymmdd
             )
         except NotImplementedError:
             raise
+        except NoDataFound:
+            pass
         except Exception as exc:
             _LOGGER.debug(
                 "Day trip catch-up fetch of %s failed for vehicle %s: %s",
@@ -324,6 +392,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                 exc,
             )
             return
+        self._day_trip_caught_up[vehicle_id] = yyyymmdd
         info = vehicle.day_trip_info
         # After an HA restart the shown count is unknown and taken as 0: the
         # day is written again, which is harmless to consumers that key trips
@@ -335,18 +404,116 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
     async def async_update_all(self) -> None:
         """Update vehicle data."""
         await self.async_check_and_refresh_token()
-        await self.hass.async_add_executor_job(
-            self.vehicle_manager.update_all_vehicles_with_cached_state
-        )
+        await self._async_poll_vehicles(mode="cached")
+        await self._async_update_day_trip_info()
         self.async_set_updated_data(self.data)
 
     async def async_force_update_all(self) -> None:
         """Force refresh vehicle data and update it."""
         await self.async_check_and_refresh_token()
-        await self.hass.async_add_executor_job(
-            self.vehicle_manager.force_refresh_all_vehicles_states
+        await self._async_poll_vehicles(mode="force")
+        await self._async_update_day_trip_info(
+            forced=set(self.vehicle_manager.vehicles)
         )
         self.async_set_updated_data(self.data)
+
+    async def _async_poll_vehicles(self, *, mode: PollMode) -> None:
+        """Poll each vehicle on its own so one failing vehicle can't fail all.
+
+        APIError is vehicle-scoped. Rate limiting and unknown exceptions are
+        account-scoped and raise UpdateFailed so Home Assistant backs off.
+        """
+        failed: set[str] = set()
+        auth_failures = 0
+        for vehicle_id in list(self.vehicle_manager.vehicles):
+            try:
+                await self._async_poll_vehicle(vehicle_id, mode=mode)
+            except AuthenticationError as err:
+                # The token is only repaired (refresh or re-login) by the next
+                # cycle's token check, which raises ConfigEntryAuthFailed itself
+                # if the credentials are bad.
+                auth_failures += 1
+                failed.add(vehicle_id)
+                self._log_vehicle_failure(vehicle_id, err)
+                if auth_failures == len(self.vehicle_manager.vehicles):
+                    raise UpdateFailed(
+                        f"Authentication failed for every vehicle: {err}"
+                    ) from err
+            except RateLimitingError as err:
+                raise UpdateFailed(
+                    f"Rate limited by the API: {err}",
+                    retry_after=RATE_LIMIT_RETRY_AFTER_S,
+                ) from err
+            except APIError as err:
+                failed.add(vehicle_id)
+                self._log_vehicle_failure(vehicle_id, err)
+            except Exception as err:
+                # UpdateFailed is logged without a traceback.
+                _LOGGER.exception("%s - Error communicating with API", DOMAIN)
+                raise UpdateFailed(f"Error communicating with API: {err}") from err
+            else:
+                self._vehicle_failures.pop(vehicle_id, None)
+        self._failed_vehicles = failed
+
+    async def _async_poll_vehicle(self, vehicle_id: str, *, mode: PollMode) -> None:
+        """Update one vehicle, falling back to the cached state if a force fails."""
+        try:
+            if mode == "check":
+                await self.hass.async_add_executor_job(
+                    self.vehicle_manager.check_and_force_update_vehicle,
+                    self.force_refresh_interval,
+                    vehicle_id,
+                )
+            elif mode == "force":
+                await self.hass.async_add_executor_job(
+                    self.vehicle_manager.force_refresh_vehicle_state, vehicle_id
+                )
+            else:
+                await self.hass.async_add_executor_job(
+                    self.vehicle_manager.update_vehicle_with_cached_state, vehicle_id
+                )
+        except Exception as err:
+            if mode == "cached":
+                raise
+            _LOGGER.warning(
+                "%s - Force refresh failed for %s (%s), using cached state: %s",
+                DOMAIN,
+                self.vehicle_manager.vehicles[vehicle_id].name,
+                vehicle_id,
+                err,
+            )
+            await self.hass.async_add_executor_job(
+                self.vehicle_manager.update_vehicle_with_cached_state, vehicle_id
+            )
+
+    def _log_vehicle_failure(self, vehicle_id: str, err: Exception) -> None:
+        vehicle = self.vehicle_manager.vehicles[vehicle_id]
+        failures = self._vehicle_failures.get(vehicle_id, 0) + 1
+        self._vehicle_failures[vehicle_id] = failures
+        _LOGGER.warning(
+            "%s - Failed to update %s (%s): %s: %s",
+            DOMAIN,
+            vehicle.name,
+            vehicle_id,
+            type(err).__name__,
+            err,
+        )
+        if failures == 3:
+            # A vehicle the backend no longer serves (e.g. a sold car) fails
+            # every poll; stop polling it by disabling the device in HA.
+            _LOGGER.warning(
+                "%s - Vehicle %s (%s) failed %s polls in a row. If the backend "
+                "no longer serves it, disable its device in Home Assistant "
+                "to stop polling it.",
+                DOMAIN,
+                vehicle.name,
+                vehicle_id,
+                failures,
+            )
+
+    def vehicle_available(self, vehicle_id: str) -> bool:
+        """Return False if the vehicle's last poll failed."""
+        return vehicle_id not in self._failed_vehicles
 
     async def async_force_refresh_vehicle(self, vehicle_id: str) -> None:
         """Force refresh a single vehicle's state."""
@@ -354,6 +521,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         await self.hass.async_add_executor_job(
             self.vehicle_manager.force_refresh_vehicle_state, vehicle_id
         )
+        await self._async_update_day_trip_info(forced={vehicle_id})
         self.async_set_updated_data(self.data)
 
     async def async_supports_svm(self, vehicle_id: str) -> bool:
@@ -431,10 +599,29 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             self.vehicle_manager.check_and_refresh_token
         )
         await self._async_save_token()
+        self._sync_vehicle_enabled_states()
+
+    @callback
+    def _sync_vehicle_enabled_states(self) -> None:
+        """Stop polling vehicles whose device the user disabled in HA."""
+        assert self.config_entry is not None
+        registry = dr.async_get(self.hass)
+        for vehicle_id, vehicle in self.vehicle_manager.vehicles.items():
+            identifiers = {(DOMAIN, vehicle_id)}
+            if vehicle.VIN:
+                identifiers.add((DOMAIN, f"vin:{vehicle.VIN}"))
+            devices = registry.async_get_devices(
+                identifiers=identifiers, config_entry_id=self.config_entry.entry_id
+            )
+            if any(device.disabled for device in devices):
+                self.vehicle_manager.disable_vehicle(vehicle_id)
+            else:
+                self.vehicle_manager.enable_vehicle(vehicle_id)
 
     async def async_await_action_and_refresh(
         self, vehicle_id: str, action_id: str
     ) -> None:
+        """Wait for a vehicle action to complete, then refresh the cached data."""
         try:
             await asyncio.sleep(5)
             await self.hass.async_add_executor_job(
@@ -527,6 +714,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                 )
 
     async def async_lock_vehicle(self, vehicle_id: str) -> None:
+        """Lock the vehicle."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.lock(vehicle_id),
@@ -534,6 +722,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_unlock_vehicle(self, vehicle_id: str) -> None:
+        """Unlock the vehicle."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.unlock(vehicle_id),
@@ -541,6 +730,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_open_charge_port(self, vehicle_id: str) -> None:
+        """Open the vehicle's charge port."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.open_charge_port(vehicle_id),
@@ -548,6 +738,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_close_charge_port(self, vehicle_id: str) -> None:
+        """Close the vehicle's charge port."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.close_charge_port(vehicle_id),
@@ -561,6 +752,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
     async def async_start_climate(
         self, vehicle_id: str, climate_options: ClimateRequestOptions
     ) -> None:
+        """Start climate control with the given options."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.start_climate(vehicle_id, climate_options),
@@ -568,6 +760,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_stop_climate(self, vehicle_id: str) -> None:
+        """Stop climate control."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.stop_climate(vehicle_id),
@@ -575,6 +768,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_start_charge(self, vehicle_id: str) -> None:
+        """Start charging."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.start_charge(vehicle_id),
@@ -582,6 +776,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_stop_charge(self, vehicle_id: str) -> None:
+        """Stop charging."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.stop_charge(vehicle_id),
@@ -589,6 +784,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_set_charge_limits(self, vehicle_id: str, ac: int, dc: int) -> None:
+        """Set the AC and DC charge limits (percent)."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.set_charge_limits(vehicle_id, ac, dc),
@@ -596,15 +792,40 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_set_charging_current(self, vehicle_id: str, level: int) -> None:
+        """Set the AC charging current level."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.set_charging_current(vehicle_id, level),
             "set charging current",
         )
 
+    async def async_set_charge_alarm_before(
+        self, vehicle_id: str, minutes: int, enabled: bool
+    ) -> None:
+        """Toggle one charge-complete alarm offset, preserving the others.
+
+        The offsets are independent flags, not a radio preset (kia_uvo#1909);
+        an unknown sibling flag (= None) is sent as off.
+        """
+        vehicle = self.vehicle_manager.vehicles[vehicle_id]
+        flags = {
+            10: bool(vehicle.ev_charge_complete_alarm_before_10min),
+            20: bool(vehicle.ev_charge_complete_alarm_before_20min),
+            30: bool(vehicle.ev_charge_complete_alarm_before_30min),
+        }
+        flags[minutes] = enabled
+        await self._async_send_action(
+            vehicle_id,
+            lambda: self.vehicle_manager.set_charge_alarm(
+                vehicle_id, flags[10], flags[20], flags[30]
+            ),
+            "set charge alarm",
+        )
+
     async def async_schedule_charging_and_climate(
         self, vehicle_id: str, schedule_options: ScheduleChargingClimateRequestOptions
     ) -> None:
+        """Set the charging and climate schedule."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.schedule_charging_and_climate(
@@ -635,7 +856,6 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             or False,
             climate_enabled=vehicle.ev_first_departure_climate_enabled or False,
             temperature=vehicle.ev_first_departure_climate_temperature or 21.0,
-            temperature_unit=vehicle._ev_first_departure_climate_temperature_unit or 0,
             defrost=vehicle.ev_first_departure_climate_defrost or False,
         )
 
@@ -643,18 +863,18 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         self, vehicle_id: str, enabled: bool
     ) -> None:
         """Toggle scheduled charging on/off."""
-        vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
-        options.charging_enabled = enabled
+        # Charge scope only: any climate field set makes the flat path emit
+        # its /hvac request (#2100).
+        options = ScheduleChargingClimateRequestOptions(charging_enabled=enabled)
         await self.async_schedule_charging_and_climate(vehicle_id, options)
 
     async def async_set_off_peak_charge_only_enabled(
         self, vehicle_id: str, enabled: bool
     ) -> None:
         """Toggle off-peak charge only on/off."""
-        vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
-        options.off_peak_charge_only_enabled = enabled
+        options = ScheduleChargingClimateRequestOptions(
+            off_peak_charge_only_enabled=enabled
+        )
         await self.async_schedule_charging_and_climate(vehicle_id, options)
 
     async def async_set_off_peak_charging(
@@ -672,25 +892,45 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         charges only during the off-peak window (time priority), ``TARGET``
         prefers off-peak tariffs but continues past the window to reach the
         target SoC (target priority). ``mode=None`` preserves the current mode
-        and only adjusts the window — used by the time entities. Other
-        schedule fields (departures) are preserved.
+        and only adjusts the window, used by the time entities. Departures
+        and climate are sent as None: the library's "leave unchanged" fill
+        keeps the flat CCS2 path from emitting its /hvac request, which
+        rebuilt from cached defaults turned departure 1 off (#2100).
         """
         vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
-        if mode is not None:
-            if mode is OffPeakChargingMode.OFF:
-                options.charging_enabled = False
-            elif mode is OffPeakChargingMode.TIME:
-                options.charging_enabled = True
-                options.off_peak_charge_only_enabled = True
-            elif mode is OffPeakChargingMode.TARGET:
-                options.charging_enabled = True
-                options.off_peak_charge_only_enabled = False
-        if start is not None:
-            options.off_peak_start_time = start
-        if end is not None:
-            options.off_peak_end_time = end
+        charging_enabled: bool | None
+        off_peak_charge_only: bool | None
+        if mode is OffPeakChargingMode.OFF:
+            charging_enabled, off_peak_charge_only = False, False
+        elif mode is OffPeakChargingMode.TIME:
+            charging_enabled, off_peak_charge_only = True, True
+        elif mode is OffPeakChargingMode.TARGET:
+            charging_enabled, off_peak_charge_only = True, False
+        else:
+            charging_enabled = vehicle.ev_schedule_charge_enabled
+            off_peak_charge_only = vehicle.ev_off_peak_charge_only_enabled
+        options = ScheduleChargingClimateRequestOptions(
+            first_departure=None,
+            second_departure=None,
+            charging_enabled=charging_enabled,
+            off_peak_start_time=(
+                start if start is not None else vehicle.ev_off_peak_start_time
+            ),
+            off_peak_end_time=(
+                end if end is not None else vehicle.ev_off_peak_end_time
+            ),
+            off_peak_charge_only_enabled=off_peak_charge_only,
+        )
         await self.async_schedule_charging_and_climate(vehicle_id, options)
+
+    def _clear_charge_scope(
+        self, options: ScheduleChargingClimateRequestOptions
+    ) -> None:
+        """Release the charge scope so the flat path skips its endpoint."""
+        options.charging_enabled = None
+        options.off_peak_start_time = None
+        options.off_peak_end_time = None
+        options.off_peak_charge_only_enabled = None
 
     async def async_set_departure_enabled(
         self, vehicle_id: str, departure_num: int, enabled: bool
@@ -698,16 +938,19 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         """Toggle a departure schedule on/off."""
         vehicle = self.vehicle_manager.vehicles[vehicle_id]
         options = self._build_schedule_options_from_vehicle(vehicle)
-        if departure_num == 1:
-            options.first_departure.enabled = enabled
-        else:
-            options.second_departure.enabled = enabled
+        departure = (
+            options.first_departure if departure_num == 1 else options.second_departure
+        )
+        if departure is not None:
+            departure.enabled = enabled
         # reservFlag (charging_enabled) must be 1 for departure slots to take
-        # effect. If the vehicle doesn't expose ev_schedule_charge_enabled
-        # (None), the builder defaults it to False, causing the API to accept
-        # the request but ignore per-slot reservChargeSet.
-        if enabled and not options.charging_enabled:
+        # effect. Force it only when enabling from a car-reported off state;
+        # otherwise leave the charge scope unchanged: its re-send is rejected
+        # as a duplicate before the hvac write lands (#1764).
+        if enabled and not vehicle.ev_schedule_charge_enabled:
             options.charging_enabled = True
+        else:
+            self._clear_charge_scope(options)
         await self.async_schedule_charging_and_climate(vehicle_id, options)
 
     async def async_set_departure_climate_enabled(
@@ -717,6 +960,9 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         vehicle = self.vehicle_manager.vehicles[vehicle_id]
         options = self._build_schedule_options_from_vehicle(vehicle)
         options.climate_enabled = enabled
+        # A climate toggle never changes charging state, and the re-sent
+        # charge scope is rejected as a duplicate before the hvac write (#1764).
+        self._clear_charge_scope(options)
         await self.async_schedule_charging_and_climate(vehicle_id, options)
 
     async def async_set_departure_defrost(
@@ -726,9 +972,11 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         vehicle = self.vehicle_manager.vehicles[vehicle_id]
         options = self._build_schedule_options_from_vehicle(vehicle)
         options.defrost = enabled
+        self._clear_charge_scope(options)
         await self.async_schedule_charging_and_climate(vehicle_id, options)
 
     async def async_start_hazard_lights(self, vehicle_id: str) -> None:
+        """Flash the hazard lights."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.start_hazard_lights(vehicle_id),
@@ -736,6 +984,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_start_hazard_lights_and_horn(self, vehicle_id: str) -> None:
+        """Flash the hazard lights and sound the horn."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.start_hazard_lights_and_horn(vehicle_id),
@@ -743,6 +992,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_start_valet_mode(self, vehicle_id: str) -> None:
+        """Turn on valet mode."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.start_valet_mode(vehicle_id),
@@ -750,6 +1000,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_stop_valet_mode(self, vehicle_id: str) -> None:
+        """Turn off valet mode."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.stop_valet_mode(vehicle_id),
@@ -757,6 +1008,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_set_v2l_limit(self, vehicle_id: str, limit: int) -> None:
+        """Set the vehicle-to-load discharge limit (percent)."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.set_vehicle_to_load_discharge_limit(
@@ -768,6 +1020,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
     async def async_set_windows(
         self, vehicle_id: str, windowOptions: WindowRequestOptions
     ) -> None:
+        """Set the state of one or more windows."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.set_windows_state(vehicle_id, windowOptions),
@@ -777,6 +1030,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
     async def async_set_navigation(
         self, vehicle_id: str, poi_list: list[POIInfo]
     ) -> None:
+        """Send points of interest to the vehicle's navigation."""
         await self._async_send_action(
             vehicle_id,
             lambda: self.vehicle_manager.set_navigation(vehicle_id, poi_list),
@@ -784,6 +1038,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_open_all_windows(self, vehicle_id: str) -> None:
+        """Open all four windows."""
         options = WindowRequestOptions(
             front_left=WINDOW_STATE.OPEN,
             front_right=WINDOW_STATE.OPEN,
@@ -797,6 +1052,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_close_all_windows(self, vehicle_id: str) -> None:
+        """Close all four windows."""
         options = WindowRequestOptions(
             front_left=WINDOW_STATE.CLOSED,
             front_right=WINDOW_STATE.CLOSED,
@@ -810,6 +1066,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
 
     async def async_vent_all_windows(self, vehicle_id: str) -> None:
+        """Put all four windows in the ventilation position."""
         options = WindowRequestOptions(
             front_left=WINDOW_STATE.VENTILATION,
             front_right=WINDOW_STATE.VENTILATION,
@@ -822,10 +1079,121 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             "vent all windows",
         )
 
+    async def async_start_push(self, vehicle_id: str) -> None:
+        """Start push for a vehicle.
+
+        Registered callbacks must be in place before the transport
+        connects, so initial events are not missed. The per-car tri-state
+        gate lives on VehicleManager.start_push; regions whose API
+        implements no push contract skip silently.
+        """
+        if not self._push_enabled:
+            _LOGGER.debug("%s - Push disabled in options, skipping", DOMAIN)
+            return
+        try:
+            self.vehicle_manager.set_push_status_callback(self._push_status_callback)
+            self.vehicle_manager.set_push_connection_change_callback(
+                self._push_connection_callback
+            )
+            started = await self.hass.async_add_executor_job(
+                self.vehicle_manager.start_push, vehicle_id
+            )
+            if started:
+                _LOGGER.debug("%s - Push started for vehicle %s", DOMAIN, vehicle_id)
+            else:
+                _LOGGER.debug(
+                    "%s - Push not started for %s (per-car or region gate)",
+                    DOMAIN,
+                    vehicle_id,
+                )
+        except NotImplementedError:
+            _LOGGER.debug(
+                "%s - Push contract absent on %s, skipping",
+                DOMAIN,
+                type(self.vehicle_manager.api).__name__,
+            )
+            return
+        except Exception as ex:
+            _LOGGER.warning("%s - Push start failed for %s: %s", DOMAIN, vehicle_id, ex)
+
+    async def async_stop_push(self) -> None:
+        """Stop push and detach callbacks."""
+        self.vehicle_manager.set_push_status_callback(None)
+        try:
+            await self.hass.async_add_executor_job(self.vehicle_manager.stop_push)
+        except Exception as ex:
+            _LOGGER.debug("%s - Push stop error (may be harmless): %s", DOMAIN, ex)
+
+    @property
+    def is_push_connected(self) -> bool:
+        """Whether the push transport is connected."""
+        return bool(self.vehicle_manager.is_push_connected)
+
+    @property
+    def is_push_enabled(self) -> bool:
+        """Whether push is enabled in options."""
+        return self._push_enabled
+
+    def _push_status_callback(self, vehicle_id: str, topic_type: str) -> None:
+        """Bridged from the transport thread on CarStatus deliveries.
+
+        Schedules a force refresh (throttled, see _schedule_push_refresh)
+        so the status entities update without waiting for the next poll.
+        """
+        _LOGGER.debug(
+            "%s - Push status update for %s, type=%s, scheduling refresh",
+            DOMAIN,
+            vehicle_id,
+            topic_type,
+        )
+        self.hass.loop.call_soon_threadsafe(self._schedule_push_refresh, vehicle_id)
+
+    def _schedule_push_refresh(self, vehicle_id: str) -> None:
+        """Schedule a force refresh for a vehicle on the HA event loop.
+
+        Throttled against the car's own last_scanned_at: bursty CarStatus
+        pushes overlapping the poll cycle trigger server-side 400-004
+        duplicate-request errors. A skipped refresh is harmless: the
+        next push or poll converges state.
+        """
+        vehicle = self.vehicle_manager.vehicles.get(vehicle_id)
+        if vehicle is None:
+            _LOGGER.debug(
+                "%s - Push refresh skipped for unknown vehicle %s", DOMAIN, vehicle_id
+            )
+            return
+        if vehicle.last_scanned_at is not None and dt.datetime.now(
+            dt.UTC
+        ) - vehicle.last_scanned_at < dt.timedelta(seconds=PUSH_REFRESH_THROTTLE_S):
+            _LOGGER.debug(
+                "%s - Push refresh skipped (throttled, last scan %ss ago)",
+                DOMAIN,
+                vehicle.last_scanned_at,
+            )
+            return
+        self.hass.async_create_task(self.async_force_refresh_vehicle(vehicle_id))
+
+    def _push_connection_callback(self, connected: bool) -> None:
+        """Bridged from the transport thread on connection state changes.
+
+        Schedules a coordinator refresh so the connectivity sensor updates.
+        """
+        _LOGGER.debug(
+            "%s - Push connection state changed: connected=%s", DOMAIN, connected
+        )
+        self.hass.loop.call_soon_threadsafe(
+            self._schedule_connection_refresh,
+        )
+
+    def _schedule_connection_refresh(self) -> None:
+        """Schedule a coordinator refresh on the HA event loop."""
+        self.hass.async_create_task(self.async_request_refresh())
+
     async def _async_save_token(self) -> None:
         """Persist the latest token into the config entry."""
         config_entry = self.config_entry
         assert config_entry is not None
+        assert self.vehicle_manager.token is not None
         new_token = self.vehicle_manager.token.to_dict()
         # Only update if token actually changed
         if new_token and new_token != config_entry.data.get(CONF_TOKEN):

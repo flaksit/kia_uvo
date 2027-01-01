@@ -14,18 +14,17 @@ given.
 import datetime
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
-import pytest
 from homeassistant.util import dt as dt_util
 from hyundai_kia_connect_api import Vehicle
+from hyundai_kia_connect_api.exceptions import NoDataFound
 from hyundai_kia_connect_api.KiaUvoApiCA import KiaUvoApiCA
-from hyundai_kia_connect_api.KiaUvoApiEU import KiaUvoApiEU
 from hyundai_kia_connect_api.Vehicle import DayTripInfo, TripInfo
+import pytest
 
-from custom_components.kia_uvo.coordinator import (
-    HyundaiKiaConnectDataUpdateCoordinator,
-)
+from custom_components.kia_uvo.coordinator import HyundaiKiaConnectDataUpdateCoordinator
+from custom_components.kia_uvo.eu_api import LegacyStatusApiEU
 from custom_components.kia_uvo.sensor import DayTripInfoEntity
 
 TODAY = datetime.datetime(2026, 9, 29, 12, 0, 0)
@@ -43,13 +42,24 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return frozen
 
 
-class _EuApi(KiaUvoApiEU):
-    """Real EU implementation with the tripinfo HTTP call replaced."""
+class _EuApi(LegacyStatusApiEU):
+    """Real EU implementation with the tripinfo HTTP call replaced.
+
+    ``status`` stands for the last cached status; None, as for other regions,
+    makes every poll fetch.
+    """
 
     def __init__(self, days: dict[str, Payload]) -> None:
         super().__init__(region=1, brand=2, language="en")
         self.days = days
         self.requested: list[str] = []
+        self.status: tuple[str, int] | None = None
+
+    def reading_key(self, vehicle_id: str) -> Any:
+        if self.status is None:
+            return None
+        self._status[vehicle_id] = self.status
+        return super().reading_key(vehicle_id)
 
     def _get_trip_info(self, _token: Any, _vehicle: Any, day: str, _kind: int) -> Any:
         self.requested.append(day)
@@ -73,10 +83,13 @@ def _coordinator(api: Any, vehicle: Vehicle) -> Any:
     coordinator.day_trip_unsupported = set()
     coordinator._day_trip_shown = {}
     coordinator._day_trip_caught_up = {}
+    coordinator._day_trip_fetches = {}
+    coordinator._failed_vehicles = set()
     coordinator.day_trip_catch_up = {}
     coordinator.last_update_success = True
     coordinator.hass = SimpleNamespace(async_add_executor_job=_executor)
     coordinator.vehicle_manager = SimpleNamespace(
+        api=api,
         vehicles={vehicle.id: vehicle},
         update_day_trip_info=lambda vid, day: api.update_day_trip_info(
             None, vehicle, day
@@ -267,15 +280,157 @@ async def test_catch_up_without_new_trips_writes_no_extra_state(
     assert coordinator.day_trip_catch_up == {}
 
 
-async def test_failed_catch_up_is_not_retried_and_keeps_today() -> None:
+async def test_failed_catch_up_is_retried_and_keeps_today() -> None:
     vehicle = Vehicle(id="v1")
     api = _EuApi({YESTERDAY_STR: RuntimeError("timeout"), TODAY_STR: _payload(2)})
     coordinator = _coordinator(api, vehicle)
 
     await _poll(coordinator)
-    await _poll(coordinator)
-
-    assert api.requested == [YESTERDAY_STR, TODAY_STR, TODAY_STR]
-    assert coordinator.day_trip_unsupported == set()
     assert coordinator.day_trip_catch_up == {}
     assert _entity(vehicle).native_value == 2
+
+    api.days[YESTERDAY_STR] = _payload(1)
+    await _poll(coordinator)
+    await _poll(coordinator)
+
+    assert api.requested == [YESTERDAY_STR, TODAY_STR] * 2 + [TODAY_STR]
+    assert coordinator.day_trip_unsupported == set()
+    assert coordinator.day_trip_catch_up["v1"].yyyymmdd == YESTERDAY_STR
+    assert _entity(vehicle).native_value == 2
+
+
+@pytest.fixture
+def gated(clock: SimpleNamespace) -> tuple[_EuApi, Any, Vehicle]:
+    """A car with a known reading, before the catch-up hour."""
+    clock.now = TODAY.replace(hour=2)
+    vehicle = Vehicle(id="v1")
+    api = _eu_api(_payload(1))
+    api.status = ("20260929010000", 1000)
+    return api, _coordinator(api, vehicle), vehicle
+
+
+async def _requests(api: _EuApi, coordinator: Any) -> list[str]:
+    api.requested.clear()
+    await _poll(coordinator)
+    return list(api.requested)
+
+
+async def test_each_reading_gets_two_fetches(gated: Any) -> None:
+    """Hyundai can add a trip one poll after the reading that came with it."""
+    api, coordinator, vehicle = gated
+    assert await _requests(api, coordinator) == [TODAY_STR]
+    api.days[TODAY_STR] = _payload(2)
+    assert await _requests(api, coordinator) == [TODAY_STR]
+    assert _entity(vehicle).native_value == 2
+    assert await _requests(api, coordinator) == []
+    assert _entity(vehicle).native_value == 2
+
+    api.status = ("20260929010000", 1001)
+    assert await _requests(api, coordinator) == [TODAY_STR]
+    assert await _requests(api, coordinator) == [TODAY_STR]
+    assert await _requests(api, coordinator) == []
+
+
+async def test_evening_fetches_hourly_while_the_reading_stands_still(
+    gated: Any, clock: SimpleNamespace
+) -> None:
+    """The trips of a day can come in late while Hyundai's status stands still."""
+    api, coordinator, vehicle = gated
+    await _poll(coordinator)
+    await _poll(coordinator)
+
+    asked = []
+    clock.now = TODAY.replace(hour=5)
+    await _poll(coordinator)  # the catch-up fetch of the previous day
+    while clock.now.date() == TODAY.date():
+        if clock.now.hour == 22 and clock.now.minute == 30:
+            api.days[TODAY_STR] = _payload(3)
+        if await _requests(api, coordinator):
+            asked.append(clock.now.strftime("%H:%M"))
+        clock.now += datetime.timedelta(minutes=15)
+
+    assert asked == ["18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]
+    clock.now = TODAY.replace(hour=23, minute=59)
+    assert _entity(vehicle).native_value == 3
+
+
+async def test_failed_fetch_does_not_count(gated: Any) -> None:
+    api, coordinator, _ = gated
+    api.days[TODAY_STR] = RuntimeError("timeout")
+    for _ in range(3):
+        assert await _requests(api, coordinator) == [TODAY_STR]
+    api.days[TODAY_STR] = _payload(1)
+    assert await _requests(api, coordinator) == [TODAY_STR]
+    assert await _requests(api, coordinator) == [TODAY_STR]
+    assert await _requests(api, coordinator) == []
+
+
+async def test_day_without_data_counts_as_fetched(gated: Any) -> None:
+    api, coordinator, vehicle = gated
+    api.days[TODAY_STR] = NoDataFound("No Data Found")
+    assert await _requests(api, coordinator) == [TODAY_STR]
+    assert await _requests(api, coordinator) == [TODAY_STR]
+    assert await _requests(api, coordinator) == []
+    assert _entity(vehicle).native_value == 0
+
+
+async def test_unchanged_reading_still_gets_rollover_and_catch_up(
+    gated: Any, clock: SimpleNamespace
+) -> None:
+    api, coordinator, vehicle = gated
+    await _poll(coordinator)
+    await _poll(coordinator)
+    api.days["20260929"] = _payload(2)
+
+    clock.now = datetime.datetime(2026, 9, 30, 0, 5)
+    assert await _requests(api, coordinator) == ["20260930"]
+    assert _entity(vehicle).native_value == 0
+    assert await _requests(api, coordinator) == ["20260930"]
+    assert await _requests(api, coordinator) == []
+
+    clock.now = datetime.datetime(2026, 9, 30, 4, 5)
+    assert await _requests(api, coordinator) == ["20260929", "20260930"]
+    assert len(coordinator.day_trip_catch_up["v1"].trip_list) == 2
+    assert await _requests(api, coordinator) == []
+
+
+async def test_forced_refresh_always_fetches(gated: Any) -> None:
+    api, coordinator, _ = gated
+    await _poll(coordinator)
+    await _poll(coordinator)
+    api.requested.clear()
+    await coordinator._async_update_day_trip_info(forced={"v1"})
+    assert api.requested == [TODAY_STR]
+
+
+async def test_failed_or_disabled_vehicle_is_not_asked(gated: Any) -> None:
+    api, coordinator, vehicle = gated
+    coordinator._failed_vehicles = {"v1"}
+    assert await _requests(api, coordinator) == []
+    coordinator._failed_vehicles = set()
+    vehicle.enabled = False
+    assert await _requests(api, coordinator) == []
+
+
+@pytest.mark.parametrize("path", ["button", "service", "cached"])
+async def test_refresh_outside_the_poll_fetches_trips(gated: Any, path: str) -> None:
+    """A forced refresh always fetches; the cached one only for a new reading."""
+    api, coordinator, _ = gated
+    coordinator.data = {}
+    coordinator.async_set_updated_data = MagicMock()
+    coordinator.async_check_and_refresh_token = AsyncMock()
+    coordinator._async_poll_vehicles = AsyncMock()
+    coordinator.vehicle_manager.force_refresh_vehicle_state = MagicMock()
+    refresh = {
+        "button": lambda: coordinator.async_force_refresh_vehicle("v1"),
+        "service": coordinator.async_force_update_all,
+        "cached": coordinator.async_update_all,
+    }[path]
+    await _poll(coordinator)
+    await _poll(coordinator)
+    api.requested.clear()
+
+    await refresh()
+
+    assert api.requested == ([] if path == "cached" else [TODAY_STR])
+    coordinator.async_set_updated_data.assert_called_once()

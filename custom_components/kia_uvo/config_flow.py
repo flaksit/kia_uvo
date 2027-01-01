@@ -6,7 +6,6 @@ import hashlib
 import logging
 from typing import Any
 
-import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
 from homeassistant.const import (
@@ -19,21 +18,24 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.selector import selector
-from hyundai_kia_connect_api import Token, VehicleManager
+from hyundai_kia_connect_api import VehicleManager
 from hyundai_kia_connect_api.ApiImpl import OTPRequest
 from hyundai_kia_connect_api.const import OTP_NOTIFY_TYPE
 from hyundai_kia_connect_api.exceptions import AuthenticationError
+import voluptuous as vol
 
 from .const import (
     BRANDS,
     CONF_BRAND,
     CONF_ENABLE_GEOLOCATION_ENTITY,
+    CONF_ENABLE_PUSH,
     CONF_FORCE_REFRESH_INTERVAL,
     CONF_NO_FORCE_REFRESH_HOUR_FINISH,
     CONF_NO_FORCE_REFRESH_HOUR_START,
     CONF_TOKEN,
     CONF_USE_EMAIL_WITH_GEOCODE_API,
     DEFAULT_ENABLE_GEOLOCATION_ENTITY,
+    DEFAULT_ENABLE_PUSH,
     DEFAULT_FORCE_REFRESH_INTERVAL,
     DEFAULT_NO_FORCE_REFRESH_HOUR_FINISH,
     DEFAULT_NO_FORCE_REFRESH_HOUR_START,
@@ -41,10 +43,27 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_USE_EMAIL_WITH_GEOCODE_API,
     DOMAIN,
+    REGION_EUROPE,
+    REGION_EUROPE_CCI,
     REGIONS,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Some EU accounts hold only the first 20 password characters; the app
+# truncates longer passwords when saving them (#1979).
+EU_PASSWORD_TRUNCATION_THRESHOLD = 20
+
+
+def _auth_error_base(config: dict[str, Any]) -> str:
+    """Swap in the password hint for EU regions when the password is >20 chars."""
+    if (
+        REGIONS[config[CONF_REGION]] in (REGION_EUROPE, REGION_EUROPE_CCI)
+        and len(config.get(CONF_PASSWORD) or "") > EU_PASSWORD_TRUNCATION_THRESHOLD
+    ):
+        return "password_truncated_hint"
+    return "invalid_auth"
+
 
 STEP_REGION_DATA_SCHEMA = vol.Schema(
     {
@@ -126,6 +145,10 @@ OPTIONS_SCHEMA = vol.Schema(
             CONF_USE_EMAIL_WITH_GEOCODE_API,
             default=DEFAULT_USE_EMAIL_WITH_GEOCODE_API,
         ): bool,
+        vol.Optional(
+            CONF_ENABLE_PUSH,
+            default=DEFAULT_ENABLE_PUSH,
+        ): bool,
     }
 )
 
@@ -134,12 +157,12 @@ async def validate_input(
     hass: HomeAssistant,
     user_input: dict[str, Any],
     vehicle_manager: VehicleManager,
-) -> Token | OTPRequest:
+) -> bool | OTPRequest:
     """Validate the user input allows us to connect."""
     try:
         result = await hass.async_add_executor_job(vehicle_manager.login)
 
-        if result is None:
+        if not result:
             raise InvalidAuth
 
         return result
@@ -154,7 +177,6 @@ class HyundaiKiaConnectOptionFlowHandler(config_entries.OptionsFlowWithReload):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle options init setup."""
-
         if user_input is not None:
             return self.async_create_entry(
                 title=self.config_entry.title, data=user_input
@@ -233,7 +255,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self.hass, full_config, self._vehicle_manager
                 )
             except InvalidAuth:
-                errors["base"] = "invalid_auth"
+                errors["base"] = _auth_error_base(full_config)
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
@@ -244,6 +266,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                     return await self.async_step_select_otp_method()
                 if self._is_reconfigure:
+                    assert self._vehicle_manager.token is not None
                     return self.async_update_reload_and_abort(
                         self._get_reconfigure_entry(),
                         data_updates={
@@ -290,10 +313,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 step_id="select_otp_method",
                 data_schema=vol.Schema({vol.Required("method"): vol.In(otp_methods)}),
             )
-        if user_input["method"] == "EMAIL":
-            method = OTP_NOTIFY_TYPE.EMAIL
-        if user_input["method"] == "SMS":
-            method = OTP_NOTIFY_TYPE.SMS
+        method = OTP_NOTIFY_TYPE[user_input["method"]]
         vehicle_manager = self._vehicle_manager
         assert vehicle_manager is not None
         await self.hass.async_add_executor_job(vehicle_manager.send_otp, method)
@@ -327,6 +347,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
         pending_login_data = self._pending_login_data
         assert pending_login_data is not None
+        assert vehicle_manager.token is not None
         pending_login_data[CONF_TOKEN] = vehicle_manager.token.to_dict()
         if self._is_reconfigure:
             return self.async_update_reload_and_abort(
@@ -369,7 +390,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 await validate_input(self.hass, full_config, self._vehicle_manager)
             except InvalidAuth:
-                errors["base"] = "invalid_auth"
+                errors["base"] = _auth_error_base(full_config)
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
@@ -457,7 +478,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 step_id="reauth_confirm",
                 data_schema=vol.Schema({}),
             )
-        self._reauth_config = True
         return await self.async_step_user()
 
 
