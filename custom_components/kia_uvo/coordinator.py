@@ -38,6 +38,7 @@ from hyundai_kia_connect_api.const import WINDOW_STATE
 from hyundai_kia_connect_api.exceptions import (
     APIError,
     AuthenticationError,
+    NoDataFound,
     RateLimitingError,
     UnsupportedControlError,
 )
@@ -64,6 +65,7 @@ from .const import (
     PUSH_REFRESH_THROTTLE_S,
     OffPeakChargingMode,
 )
+from .eu_api import LegacyStatusApiEU, ReadingKey, use_legacy_status
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -98,8 +100,11 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         # Trip count the sensor showed, per vehicle and day, for today and
         # yesterday only: the baseline the catch-up fetch is compared to.
         self._day_trip_shown: dict[str, dict[str, int]] = {}
-        # Last day each vehicle's catch-up fetch was attempted for.
+        # Last day each vehicle's catch-up fetch succeeded for.
         self._day_trip_caught_up: dict[str, str] = {}
+        # Per vehicle, the reading today's trips were last fetched for and how
+        # many of those fetches succeeded.
+        self._day_trip_fetches: dict[str, tuple[ReadingKey, int]] = {}
         # Previous day's complete data, written by the sensor as one extra
         # state and then popped.
         self.day_trip_catch_up: dict[str, DayTripInfo] = {}
@@ -134,6 +139,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             if config_entry.data.get(CONF_TOKEN, None)
             else None,
         )
+        use_legacy_status(self.vehicle_manager)
         self.scan_interval: int = (
             config_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL) * 60
         )
@@ -230,13 +236,36 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         await self._async_update_day_trip_info()
         return self.data
 
-    async def _async_update_day_trip_info(self) -> None:
-        """Fetch today's per-trip data for every vehicle.
+    def _day_trips_due(self, vehicle_id: str) -> bool:
+        """Return whether today's trips can differ from the last fetch.
+
+        Hyundai can add a trip after the reading that came with it, so each
+        reading gets two fetches, one poll apart. Without a reading key (other
+        regions and CCS2 cars) every poll fetches.
+        """
+        key = self._reading_key(vehicle_id)
+        fetched_for, fetches = self._day_trip_fetches.get(vehicle_id, (None, 0))
+        return key is None or fetched_for != key or fetches < 2
+
+    def _reading_key(self, vehicle_id: str) -> ReadingKey | None:
+        api = self.vehicle_manager.api
+        return (
+            api.reading_key(vehicle_id) if isinstance(api, LegacyStatusApiEU) else None
+        )
+
+    async def _async_update_day_trip_info(
+        self, *, forced: set[str] | None = None
+    ) -> None:
+        """Fetch today's per-trip data for every vehicle that may have new trips.
+
+        Vehicles in ``forced`` are always fetched. Vehicles whose status poll
+        failed or whose device is disabled are skipped.
 
         A region without the endpoint raises NotImplementedError: the vehicle is
         added to day_trip_unsupported and skipped until HA restarts. A call that
-        returns with day_trip_info None is a supported vehicle with no trips
-        today (the library only builds a DayTripInfo from a non-empty day).
+        returns with day_trip_info None, or raises NoDataFound, is a supported
+        vehicle with no trips today (the library only builds a DayTripInfo from
+        a non-empty day). Any other failure is tried again at the next poll.
 
         From DAY_TRIP_CATCH_UP_HOUR on, the previous day is fetched once more
         first; see _async_catch_up_day_trip_info.
@@ -245,7 +274,11 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         today_str = now.strftime("%Y%m%d")
         yesterday_str = (now.date() - timedelta(days=1)).strftime("%Y%m%d")
         for vehicle_id, vehicle in self.vehicle_manager.vehicles.items():
-            if vehicle_id in self.day_trip_unsupported:
+            if (
+                vehicle_id in self.day_trip_unsupported
+                or vehicle_id in self._failed_vehicles
+                or not vehicle.enabled
+            ):
                 continue
             # Day rollover: drop the previous day's trips so a failed fetch
             # after midnight cannot report them as today's.
@@ -255,11 +288,19 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             ):
                 vehicle.day_trip_info = None
             previous = vehicle.day_trip_info
+            catch_up = (
+                now.hour >= DAY_TRIP_CATCH_UP_HOUR
+                and self._day_trip_caught_up.get(vehicle_id) != yesterday_str
+            )
+            if not (
+                catch_up
+                or vehicle_id in (forced or ())
+                or self._day_trips_due(vehicle_id)
+            ):
+                continue
+            key = self._reading_key(vehicle_id)
             try:
-                if (
-                    now.hour >= DAY_TRIP_CATCH_UP_HOUR
-                    and self._day_trip_caught_up.get(vehicle_id) != yesterday_str
-                ):
+                if catch_up:
                     await self._async_catch_up_day_trip_info(
                         vehicle_id, vehicle, yesterday_str
                     )
@@ -268,6 +309,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                     vehicle_id,
                     today_str,
                 )
+                self._count_day_trip_fetch(vehicle_id, key)
             except NotImplementedError:
                 self.day_trip_unsupported.add(vehicle_id)
                 _LOGGER.debug(
@@ -275,6 +317,9 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                     vehicle_id,
                 )
                 continue
+            except NoDataFound:
+                vehicle.day_trip_info = previous
+                self._count_day_trip_fetch(vehicle_id, key)
             except Exception as exc:
                 # The library clears day_trip_info before the request; keep
                 # today's last good data instead of dropping to 0 trips.
@@ -291,6 +336,15 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                 today_str: len(info.trip_list) if info is not None else 0,
             }
 
+    def _count_day_trip_fetch(self, vehicle_id: str, key: ReadingKey | None) -> None:
+        if key is None:
+            return
+        fetched_for, fetches = self._day_trip_fetches.get(vehicle_id, (None, 0))
+        self._day_trip_fetches[vehicle_id] = (
+            key,
+            fetches + 1 if fetched_for == key else 1,
+        )
+
     async def _async_catch_up_day_trip_info(
         self, vehicle_id: str, vehicle: Vehicle, yyyymmdd: str
     ) -> None:
@@ -299,16 +353,17 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         Covers trips that cross midnight (booked on their start day, uploaded
         after they end) and trips a car uploads late. When the day has more
         trips than the sensor showed, it is handed to the sensor through
-        day_trip_catch_up. Attempted once per day: a failure is only logged.
-        Overwrites vehicle.day_trip_info; the caller fetches today next.
+        day_trip_catch_up. Done once per day; a failure is tried again at the
+        next poll. Overwrites vehicle.day_trip_info; the caller fetches today next.
         """
-        self._day_trip_caught_up[vehicle_id] = yyyymmdd
         try:
             await self.hass.async_add_executor_job(
                 self.vehicle_manager.update_day_trip_info, vehicle_id, yyyymmdd
             )
         except NotImplementedError:
             raise
+        except NoDataFound:
+            pass
         except Exception as exc:
             _LOGGER.debug(
                 "Day trip catch-up fetch of %s failed for vehicle %s: %s",
@@ -317,6 +372,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                 exc,
             )
             return
+        self._day_trip_caught_up[vehicle_id] = yyyymmdd
         info = vehicle.day_trip_info
         # After an HA restart the shown count is unknown and taken as 0: the
         # day is written again, which is harmless to consumers that key trips
@@ -329,12 +385,16 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         """Update vehicle data."""
         await self.async_check_and_refresh_token()
         await self._async_poll_vehicles(mode="cached")
+        await self._async_update_day_trip_info()
         self.async_set_updated_data(self.data)
 
     async def async_force_update_all(self) -> None:
         """Force refresh vehicle data and update it."""
         await self.async_check_and_refresh_token()
         await self._async_poll_vehicles(mode="force")
+        await self._async_update_day_trip_info(
+            forced=set(self.vehicle_manager.vehicles)
+        )
         self.async_set_updated_data(self.data)
 
     async def _async_poll_vehicles(self, *, mode: PollMode) -> None:
@@ -440,6 +500,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         await self.hass.async_add_executor_job(
             self.vehicle_manager.force_refresh_vehicle_state, vehicle_id
         )
+        await self._async_update_day_trip_info(forced={vehicle_id})
         self.async_set_updated_data(self.data)
 
     async def async_supports_svm(self, vehicle_id: str) -> bool:

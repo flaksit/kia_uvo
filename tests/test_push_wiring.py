@@ -205,6 +205,8 @@ def _shim_coordinator(hass: MagicMock) -> HyundaiKiaConnectDataUpdateCoordinator
     # device-registry sync is out of scope for the shim: a MagicMock hass
     # would report every device as disabled and skip the force refresh
     coordinator._sync_vehicle_enabled_states = lambda: None
+    # The day-trip loop has its own tests (test_day_trip_info.py).
+    coordinator.day_trip_unsupported = {"v1"}
     return coordinator
 
 
