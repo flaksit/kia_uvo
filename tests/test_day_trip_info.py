@@ -331,6 +331,29 @@ async def test_each_reading_gets_two_fetches(gated: Any) -> None:
     assert await _requests(api, coordinator) == []
 
 
+async def test_evening_fetches_hourly_while_the_reading_stands_still(
+    gated: Any, clock: SimpleNamespace
+) -> None:
+    """The trips of a day can come in late while Hyundai's status stands still."""
+    api, coordinator, vehicle = gated
+    await _poll(coordinator)
+    await _poll(coordinator)
+
+    asked = []
+    clock.now = TODAY.replace(hour=5)
+    await _poll(coordinator)  # the catch-up fetch of the previous day
+    while clock.now.date() == TODAY.date():
+        if clock.now.hour == 22 and clock.now.minute == 30:
+            api.days[TODAY_STR] = _payload(3)
+        if await _requests(api, coordinator):
+            asked.append(clock.now.strftime("%H:%M"))
+        clock.now += datetime.timedelta(minutes=15)
+
+    assert asked == ["18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]
+    clock.now = TODAY.replace(hour=23, minute=59)
+    assert _entity(vehicle).native_value == 3
+
+
 async def test_failed_fetch_does_not_count(gated: Any) -> None:
     api, coordinator, _ = gated
     api.days[TODAY_STR] = RuntimeError("timeout")

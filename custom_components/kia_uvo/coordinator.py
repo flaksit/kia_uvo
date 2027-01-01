@@ -81,6 +81,11 @@ SIGNAL_SVM_RENDER = DOMAIN + "_{}_svm_render"
 # with today's trips in the history.
 DAY_TRIP_CATCH_UP_HOUR = 4
 
+# From this local hour on, the trips are fetched once an hour even without a new
+# reading: a car's status can stand still at Hyundai for days while the trips of
+# each day still come in, late in the evening. All day would cost more calls.
+DAY_TRIP_EVENING_HOUR = 18
+
 # How long to leave Hyundai alone after it refused a call for the rate limit.
 RATE_LIMIT_RETRY_AFTER_S = 2 * 60 * 60
 
@@ -105,9 +110,9 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         self._day_trip_shown: dict[str, dict[str, int]] = {}
         # Last day each vehicle's catch-up fetch succeeded for.
         self._day_trip_caught_up: dict[str, str] = {}
-        # Per vehicle, the reading today's trips were last fetched for and how
-        # many of those fetches succeeded.
-        self._day_trip_fetches: dict[str, tuple[ReadingKey, int]] = {}
+        # Per vehicle, the reading today's trips were last fetched for, how many
+        # of those fetches succeeded, and when the last one did.
+        self._day_trip_fetches: dict[str, tuple[ReadingKey, int, dt.datetime]] = {}
         # Previous day's complete data, written by the sensor as one extra
         # state and then popped.
         self.day_trip_catch_up: dict[str, DayTripInfo] = {}
@@ -205,7 +210,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         except AuthenticationError as AuthError:
             raise ConfigEntryAuthFailed(AuthError) from AuthError
         except RateLimitingError as err:
-            # At setup the vehicle list is read here as well.
+            # Not in upstream, where this falls under the 60 s below.
             raise UpdateFailed(
                 f"Rate limited by the API: {err}", retry_after=RATE_LIMIT_RETRY_AFTER_S
             ) from err
@@ -248,14 +253,21 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         """Return whether today's trips can differ from the last fetch.
 
         Hyundai can add a trip after the reading that came with it, so each
-        reading gets two fetches, one poll apart. Trips that come later, while
-        the reading stands still at Hyundai, wait for the next reading or for
-        the catch-up fetch of the next morning. Without a reading key (other
-        regions and CCS2 cars) every poll fetches.
+        reading gets two fetches, one poll apart. In the evening one more
+        follows every hour; see DAY_TRIP_EVENING_HOUR. Without a reading key
+        (other regions and CCS2 cars) every poll fetches.
         """
         key = self._reading_key(vehicle_id)
-        fetched_for, fetches = self._day_trip_fetches.get(vehicle_id, (None, 0))
-        return key is None or fetched_for != key or fetches < 2
+        fetch = self._day_trip_fetches.get(vehicle_id)
+        if key is None or fetch is None:
+            return True
+        fetched_for, fetches, fetched_at = fetch
+        if fetched_for != key or fetches < 2:
+            return True
+        now = dt_util.now()
+        return now.hour >= DAY_TRIP_EVENING_HOUR and now - fetched_at >= timedelta(
+            hours=1
+        )
 
     def _reading_key(self, vehicle_id: str) -> ReadingKey | None:
         api = self.vehicle_manager.api
@@ -349,11 +361,9 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
     def _count_day_trip_fetch(self, vehicle_id: str, key: ReadingKey | None) -> None:
         if key is None:
             return
-        fetched_for, fetches = self._day_trip_fetches.get(vehicle_id, (None, 0))
-        self._day_trip_fetches[vehicle_id] = (
-            key,
-            fetches + 1 if fetched_for == key else 1,
-        )
+        fetch = self._day_trip_fetches.get(vehicle_id)
+        fetches = fetch[1] + 1 if fetch is not None and fetch[0] == key else 1
+        self._day_trip_fetches[vehicle_id] = (key, fetches, dt_util.now())
 
     async def _async_catch_up_day_trip_info(
         self, vehicle_id: str, vehicle: Vehicle, yyyymmdd: str

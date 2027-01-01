@@ -60,7 +60,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     try:
         await coordinator.async_config_entry_first_refresh()
     except ConfigEntryAuthFailed, ConfigEntryNotReady:
-        # Home Assistant's own ConfigEntryNotReady carries the retry_after.
+        # Not in upstream, which wraps this one too and so loses its retry_after.
         raise
     except Exception as ex:
         raise ConfigEntryNotReady(f"Config Not Ready: {ex}") from ex
