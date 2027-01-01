@@ -16,16 +16,14 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
-import pytest
 from homeassistant.util import dt as dt_util
 from hyundai_kia_connect_api import Vehicle
 from hyundai_kia_connect_api.KiaUvoApiCA import KiaUvoApiCA
 from hyundai_kia_connect_api.KiaUvoApiEU import KiaUvoApiEU
 from hyundai_kia_connect_api.Vehicle import DayTripInfo, TripInfo
+import pytest
 
-from custom_components.kia_uvo.coordinator import (
-    HyundaiKiaConnectDataUpdateCoordinator,
-)
+from custom_components.kia_uvo.coordinator import HyundaiKiaConnectDataUpdateCoordinator
 from custom_components.kia_uvo.sensor import DayTripInfoEntity
 
 TODAY = datetime.datetime(2026, 9, 29, 12, 0, 0)

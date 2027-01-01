@@ -10,8 +10,8 @@ entity request.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
+import logging
 
 from homeassistant.components.image import ImageEntity
 from homeassistant.config_entries import ConfigEntry
@@ -49,7 +49,7 @@ SVM_VIEWS: tuple[SVMView, ...] = (
     SVMView("rear", "svm_rear", "mdi:car-arrow-left", 2),
     SVMView("left", "svm_left", "mdi:car-side", 2),
     SVMView("right", "svm_right", "mdi:car-side", 2),
-    SVMView("top", "svm_top", "mdi:car-360", 4),
+    SVMView("top", "svm_top", "mdi:rotate360", 4),
 )
 
 
@@ -73,10 +73,8 @@ async def async_setup_entry(
             # not wake the car.
             try:
                 await coordinator.async_get_svm_details(vehicle_id)
-            except Exception:
-                _LOGGER.debug(
-                    "SVM initial fetch failed for %s", vehicle_id, exc_info=True
-                )
+            except Exception as ex:
+                _LOGGER.debug("SVM initial fetch failed for %s: %s", vehicle_id, ex)
             for order, view in enumerate(SVM_VIEWS):
                 entities.append(SVMImageEntity(coordinator, vehicle, view, order))
 
@@ -95,6 +93,7 @@ class SVMImageEntity(ImageEntity, HyundaiKiaConnectEntity):
         view: SVMView,
         order: int,
     ) -> None:
+        """Initialize the SVM image entity."""
         # ImageEntity.__init__ sets up the image-proxy client + access_tokens
         # (it does not call super().__init__, so call it explicitly).
         ImageEntity.__init__(self, coordinator.hass)
