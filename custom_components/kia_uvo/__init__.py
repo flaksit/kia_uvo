@@ -59,7 +59,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     coordinator = HyundaiKiaConnectDataUpdateCoordinator(hass, config_entry)
     try:
         await coordinator.async_config_entry_first_refresh()
-    except ConfigEntryAuthFailed:
+    except ConfigEntryAuthFailed, ConfigEntryNotReady:
+        # Home Assistant's own ConfigEntryNotReady carries the retry_after.
         raise
     except Exception as ex:
         raise ConfigEntryNotReady(f"Config Not Ready: {ex}") from ex

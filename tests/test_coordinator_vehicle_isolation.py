@@ -385,6 +385,20 @@ async def test_first_update_uses_check_mode_outside_no_force_window() -> None:
     assert coordinator.vehicle_manager.calls == [("force", "a")]
 
 
+async def test_rate_limit_during_token_check_waits_two_hours() -> None:
+    """The token check also reads the vehicle list at setup."""
+    coordinator = _make_update_coordinator({"a": _FakeVehicle("a")})
+    coordinator.vehicle_manager.check_and_refresh_token = MagicMock(
+        side_effect=RateLimitingError("slow down")
+    )
+
+    with pytest.raises(UpdateFailed) as err:
+        await coordinator._async_update_data()
+
+    assert err.value.retry_after == 2 * 60 * 60
+    assert coordinator.vehicle_manager.calls == []
+
+
 async def test_first_update_polls_cached_during_no_force_window() -> None:
     """Inside the no-force hours the periodic poll uses the cached state."""
     coordinator = _make_update_coordinator({"a": _FakeVehicle("a")})

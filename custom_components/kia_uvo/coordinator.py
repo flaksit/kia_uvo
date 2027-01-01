@@ -81,6 +81,9 @@ SIGNAL_SVM_RENDER = DOMAIN + "_{}_svm_render"
 # with today's trips in the history.
 DAY_TRIP_CATCH_UP_HOUR = 4
 
+# How long to leave Hyundai alone after it refused a call for the rate limit.
+RATE_LIMIT_RETRY_AFTER_S = 2 * 60 * 60
+
 # "check" lets the library pick force or cached, "cached" is the server-side
 # cached state, "force" is an explicit fresh read.
 PollMode = Literal["check", "cached", "force"]
@@ -201,6 +204,11 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             await self.async_check_and_refresh_token()
         except AuthenticationError as AuthError:
             raise ConfigEntryAuthFailed(AuthError) from AuthError
+        except RateLimitingError as err:
+            # At setup the vehicle list is read here as well.
+            raise UpdateFailed(
+                f"Rate limited by the API: {err}", retry_after=RATE_LIMIT_RETRY_AFTER_S
+            ) from err
         except Exception as err:
             # Transient API errors (e.g. DeviceIDError, ReadTimeoutError) from
             # Kia's EU backend must be surfaced as UpdateFailed rather than
@@ -240,7 +248,9 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         """Return whether today's trips can differ from the last fetch.
 
         Hyundai can add a trip after the reading that came with it, so each
-        reading gets two fetches, one poll apart. Without a reading key (other
+        reading gets two fetches, one poll apart. Trips that come later, while
+        the reading stands still at Hyundai, wait for the next reading or for
+        the catch-up fetch of the next morning. Without a reading key (other
         regions and CCS2 cars) every poll fetches.
         """
         key = self._reading_key(vehicle_id)
@@ -421,7 +431,8 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                     ) from err
             except RateLimitingError as err:
                 raise UpdateFailed(
-                    f"Rate limited by the API: {err}", retry_after=2 * 60 * 60
+                    f"Rate limited by the API: {err}",
+                    retry_after=RATE_LIMIT_RETRY_AFTER_S,
                 ) from err
             except APIError as err:
                 failed.add(vehicle_id)

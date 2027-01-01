@@ -27,6 +27,15 @@ async def test_auth_failure_propagates_unchanged() -> None:
 
 
 @pytest.mark.asyncio
+async def test_not_ready_propagates_unchanged() -> None:
+    """Home Assistant puts the wait after a rate limit on this exception."""
+    error = ConfigEntryNotReady("rate limited")
+    with _patch_first_refresh(error), pytest.raises(ConfigEntryNotReady) as info:
+        await async_setup_entry(MagicMock(), MagicMock())
+    assert info.value is error
+
+
+@pytest.mark.asyncio
 async def test_other_failure_becomes_not_ready_with_cause() -> None:
     error = RuntimeError("vendor down")
     with _patch_first_refresh(error), pytest.raises(ConfigEntryNotReady) as info:
